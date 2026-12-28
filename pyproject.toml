@@ -1,0 +1,8 @@
+[project]
+name = "geometry-ai-train"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "unsloth>=2026.12.16",
+    "vllm>=0.36.0",
+]
