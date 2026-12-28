@@ -1,3 +1,8 @@
 dataset
 tmuxSetup.md
 parse.log
+output
+.venv
+unsloth_compiled_cache
+__pycache__
+Qwen3-4B-unsloth-bnb-4bit
