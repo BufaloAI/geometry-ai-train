@@ -6,3 +6,5 @@ output
 unsloth_compiled_cache
 __pycache__
 Qwen3-4B-unsloth-bnb-4bit
+sft_lora_adapter
+sft_output

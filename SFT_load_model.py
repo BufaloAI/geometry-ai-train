@@ -1,11 +1,14 @@
 import torch
 from unsloth import FastLanguageModel
 from trl import SFTConfig, SFTTrainer
+from datasets import Dataset
 
 from parse_data_sft import dataset
 
 # Modify this relative to data size.
 max_length=2048
+
+dataset = Dataset.from_list(dataset)
 
 model, tokenizer = FastLanguageModel.from_pretrained(
     model_name="./Qwen3-4B-unsloth-bnb-4bit",
@@ -23,7 +26,7 @@ model = FastLanguageModel.get_peft_model(
     lora_alpha=16,
     lora_dropout=0,
     bias="none",
-    use_gradient_chokepoint="unsloth",
+    use_gradient_checkpointing="unsloth",
     random_state=3169
 )
 
