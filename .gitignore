@@ -8,3 +8,10 @@ __pycache__
 Qwen3-4B-unsloth-bnb-4bit
 sft_lora_adapter
 sft_output
+curated_v1
+sft_lora_adapter_smoke
+runs
+grpo_smoke
+grpo_smoke_lora_adapter
+grpo_output
+grpo_output_lora_adapter
