@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reward import FINAL_RE, answers_match, extract_final  # noqa: E402
 
+META = {"truncated": None}        # filled by generate_all(): which samples hit --max-new-tokens
 LETTER = r"(?<![A-Za-zÇĞİÖŞÜçğıöşü])\(?([A-E])\)?(?![A-Za-zÇĞİÖŞÜçğıöşü])"
 
 
@@ -69,6 +70,9 @@ def summarize(recs, results):
     if k > 1:
         print(f"solved at least once (pass@{k}): {sum(any(r['correct']) for r in results)}/{len(results)}")
     print(f"answered in the 'Cevap:' format: {100 * sum(sum(r['has_format']) for r in results) / max(tot_n, 1):.0f}% of samples")
+    if META["truncated"]:
+        t = sum(sum(x) for x in META["truncated"])
+        print(f"samples cut off by the token limit: {t}/{tot_n} ({100 * t / max(tot_n, 1):.0f}%)  <- if high, raise --max-new-tokens")
     for key in ("answer_type", "book"):
         groups = defaultdict(lambda: [0, 0])
         for rec, r in zip(recs, results):
@@ -80,6 +84,7 @@ def summarize(recs, results):
 
 
 def generate_all(args, recs):
+    import torch
     from unsloth import FastLanguageModel
     model, tok = FastLanguageModel.from_pretrained(model_name=args.model, max_seq_length=args.max_seq_len,
                                                    load_in_4bit=True)
@@ -88,23 +93,48 @@ def generate_all(args, recs):
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     sampling = args.k > 1 or args.temperature > 0
-    out = []
-    for i in range(0, len(recs), args.batch):
-        chunk = recs[i:i + args.batch]
-        texts = []
-        for r in chunk:
-            msgs = ([{"role": "system", "content": args.system}] if args.system else []) + \
-                   [{"role": "user", "content": r["prompt"]}]
-            texts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+    tmpl_kw = {"enable_thinking": False} if args.no_think else {}
+    META["truncated"] = []
+
+    def run(texts, n_ret):
         enc = tok(texts, return_tensors="pt", padding=True).to("cuda")
-        kw = dict(max_new_tokens=args.max_new_tokens, pad_token_id=tok.pad_token_id, num_return_sequences=args.k,
+        kw = dict(max_new_tokens=args.max_new_tokens, pad_token_id=tok.pad_token_id, num_return_sequences=n_ret,
                   do_sample=sampling)
         if sampling:
             kw.update(temperature=args.temperature or 0.8, top_p=0.95)
         gen = model.generate(**enc, **kw)[:, enc.input_ids.shape[1]:]
-        dec = tok.batch_decode(gen, skip_special_tokens=True)
-        out += [dec[j * args.k:(j + 1) * args.k] for j in range(len(chunk))]
-        print(f"  {min(i + args.batch, len(recs))}/{len(recs)}", flush=True)
+        return tok.batch_decode(gen, skip_special_tokens=True), (gen != tok.pad_token_id).sum(dim=1).tolist()
+
+    # --batch counts SEQUENCES per generate call: with k samples per problem that is batch // k problems at a time
+    step = max(1, args.batch // args.k)
+    out = []
+    for i in range(0, len(recs), step):
+        chunk = recs[i:i + step]
+        texts = []
+        for r in chunk:
+            msgs = ([{"role": "system", "content": args.system}] if args.system else []) + \
+                   [{"role": "user", "content": r["prompt"]}]
+            texts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **tmpl_kw))
+        try:
+            dec, n_new = run(texts, args.k)
+            per = [dec[j * args.k:(j + 1) * args.k] for j in range(len(chunk))]
+            nn = [n_new[j * args.k:(j + 1) * args.k] for j in range(len(chunk))]
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            print("  out of memory - retrying one sample at a time", flush=True)
+            per, nn = [], []
+            for t in texts:
+                d_all, n_all = [], []
+                for _ in range(args.k):
+                    d, n = run([t], 1)
+                    d_all += d
+                    n_all += n
+                    torch.cuda.empty_cache()
+                per.append(d_all)
+                nn.append(n_all)
+        out += per
+        META["truncated"] += [[n >= args.max_new_tokens for n in row] for row in nn]
+        print(f"  {min(i + step, len(recs))}/{len(recs)}", flush=True)
     return out
 
 
@@ -156,11 +186,14 @@ def main():
     ap.add_argument("--out", type=Path, default=Path("runs/eval.jsonl"))
     ap.add_argument("--k", type=int, default=1, help="answers sampled per problem")
     ap.add_argument("--temperature", type=float, default=0.0, help="0 = greedy when k=1; k>1 uses 0.8 if unset")
-    ap.add_argument("--max-new-tokens", type=int, default=700)
+    ap.add_argument("--max-new-tokens", type=int, default=1024)
     ap.add_argument("--max-seq-len", type=int, default=2048)
-    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--batch", type=int, default=4, help="sequences per generate call (not problems); lower it if you run out of memory")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--system", help="system prompt text (must match what you trained with; default none)")
+    ap.add_argument("--no-think", action="store_true",
+                    help="Qwen3 hybrid models: switch thinking off in the chat template. Use it for the BASE model, "
+                         "otherwise it spends the token budget on <think> text and scores near zero")
     ap.add_argument("--lenient", action="store_true", help="if there is no 'Cevap:' line, use the last letter/number at the end")
     ap.add_argument("--filter-out", type=Path, help="write the problems with min-pass < pass_rate < max-pass here")
     ap.add_argument("--min-pass", type=float, default=0.0)
@@ -190,10 +223,15 @@ def main():
     summarize(recs, results)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    rows_written = []
     with open(args.out, "w", encoding="utf-8") as f:
         for r, g, s in zip(recs, gens, results):
-            f.write(json.dumps({"id": r.get("id"), "answer": r["answer"], "pass_rate": s["pass_rate"], "preds": s["preds"],
-                                "completions": g}, ensure_ascii=False) + "\n")
+            row = {"id": r.get("id"), "answer": r["answer"], "pass_rate": s["pass_rate"], "preds": s["preds"],
+                   "completions": g}
+            if META["truncated"]:
+                row["truncated"] = META["truncated"][len(rows_written)]
+            rows_written.append(1)
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     print("per-problem results:", args.out)
     if args.filter_out:
         keep = [{**r, "pass_rate": s["pass_rate"]} for r, s in zip(recs, results)
